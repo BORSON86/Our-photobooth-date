@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LDR Online Photobooth</title>
+    <script src="https://unpkg.com/peerjs@1.4.7/dist/peerjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.5.1/dist/confetti.browser.min.js"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #f0f2f5;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+        }
+        h1 { color: #ff4b5c; }
+        .setup-panel, .booth-panel {
+            background: white;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+            text-align: center;
+            max-width: 500px;
+            width: 100%;
+        }
+        .hidden { display: none !important; }
+        .video-container {
+            display: flex;
+            gap: 10px;
+            justify-content: center;
+            margin-bottom: 20px;
+        }
+        video {
+            width: 45%;
+            border-radius: 8px;
+            background: #333;
+            transform: scaleX(-1); /* Mirror view for natural posing */
+        }
+        button {
+            background: #ff4b5c;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            font-size: 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background: #e03e4d; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        #countdown {
+            font-size: 48px;
+            font-weight: bold;
+            color: #ff4b5c;
+            height: 60px;
+        }
+        #strip-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        canvas {
+            border: 8px solid white;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+            background: #fff;
+        }
+        .share-url {
+            background: #e9ecef;
+            padding: 10px;
+            border-radius: 6px;
+            word-break: break-all;
+            margin: 10px 0;
+            font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>📸 LDR Photobooth</h1>
+
+    <div id="setup" class="setup-panel">
+        <h3>Connect with your partner</h3>
+        <div id="host-controls">
+            <p>Share this link with your partner:</p>
+            <div class="share-url" id="join-link">Generating link...</div>
+            <p id="status">Waiting for partner to join...</p>
+        </div>
+    </div>
+
+    <div id="booth" class="booth-panel hidden">
+        <div id="countdown"></div>
+        <div class="video-container">
+            <video id="localVideo" autoplay playsinline muted></video>
+            <video id="remoteVideo" autoplay playsinline></video>
+        </div>
+        <button id="snap-btn">Take Photo Strip!</button>
+    </div>
+
+    <div id="result" class="hidden">
+        <h3>Your Photo Strip</h3>
+        <div id="strip-container"></div>
+        <br>
+        <button onclick="window.location.reload()">Take Another</button>
+    </div>
+
+    <script>
+        const localVideo = document.getElementById('localVideo');
+        const remoteVideo = document.getElementById('remoteVideo');
+        const snapBtn = document.getElementById('snap-btn');
+        const countdownEl = document.getElementById('countdown');
+        
+        let peer, conn, localStream;
+        let photosCaptured = [];
+        let captureInterval;
+
+        // Automatically detect if we are the host or the guest joining via URL
+        const urlParams = new URLSearchParams(window.location.search);
+        const partnerId = urlParams.get('room');
+
+        // Request Camera Access immediately
+        navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+            .then(stream => {
+                localStream = stream;
+                localVideo.srcObject = stream;
+                initPeer();
+            })
+            .catch(err => {
+                alert("Camera access is required for the photobooth to work!");
+                console.error(err);
+            });
+
+        function initPeer() {
+            // Initializing PeerJS using their free public cloud server
+            peer = new Peer();
+
+            peer.on('open', (id) => {
+                if (!partnerId) {
+                    // Host path: generate connection link
+                    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${id}`;
+                    document.getElementById('join-link').innerText = joinUrl;
+                } else {
+                    // Guest path: connect to host
+                    document.getElementById('setup').innerHTML = "<h3>Connecting to partner...</h3>";
+                    connectToPartner(partnerId);
+                }
+            });
+
+            // Host handling incoming guest connection
+            peer.on('connection', (connection) => {
+                conn = connection;
+                setupDataChannel();
+                // Call back with video stream
+                peer.call(conn.peer, localStream);
+            });
+
+            // Handling incoming video stream
+            peer.on('call', (call) => {
+                call.answer(localStream);
+                call.on('stream', (remoteStream) => {
+                    remoteVideo.srcObject = remoteStream;
+                    startBoothUI();
+                });
+            });
+        }
+
+        function connectToPartner(id) {
+            conn = peer.connect(id);
+            setupDataChannel();
+        }
+
+        function setupDataChannel() {
+            conn.on('open', () => {
+                startBoothUI();
+            });
+
+            // Handle synced events from partner
+            conn.on('data', (data) => {
+                if (data.type === 'START_COUNTDOWN') {
+                    runCountdown();
+                }
+            });
+        }
+
+        function startBoothUI() {
+            document.getElementById('setup').classList.add('hidden');
+            document.getElementById('booth').classList.remove('hidden');
+        }
+
+        // Trigger countdown synced across both devices
+        snapBtn.addEventListener('click', () => {
+            conn.send({ type: 'START_COUNTDOWN' });
+            runCountdown();
+        });
+
+        function runCountdown() {
+            snapBtn.disabled = true;
+            photosCaptured = [];
+            let count = 3;
+            countdownEl.innerText = count;
+
+            captureInterval = setInterval(() => {
+                count--;
+                if (count > 0) {
+                    countdownEl.innerText = count;
+                } else if (count === 0) {
+                    countdownEl.innerText = "📸 CHEESE! 📸";
+                    captureFrame();
+                } else {
+                    clearInterval(captureInterval);
+                    countdownEl.innerText = "";
+                    generatePhotoStrip();
+                }
+            }, 1000);
+        }
+
+        // Capture current frame from both video elements
+        function captureFrame() {
+            const canvas = document.createElement('canvas');
+            // Hardcoded size for a standard grid block
+            canvas.width = 640;
+            canvas.height = 240; 
+            const ctx = canvas.getContext('2d');
+
+            // Draw Local Video (Mirrored for natural look)
+            ctx.save();
+            ctx.translate(320, 0);
+            ctx.scale(-1, 1);
+            ctx.drawImage(localVideo, 0, 0, 320, 240);
+            ctx.restore();
+
+            // Draw Remote Video (Mirrored)
+            ctx.save();
+            ctx.translate(640, 0);
+            ctx.scale(-1, 1);
+            ctx.drawImage(remoteVideo, 0, 0, 320, 240);
+            ctx.restore();
+
+            photosCaptured.push(canvas);
+        }
+
+        // Compile standard 4-cut vertical strip
+        function generatePhotoStrip() {
+            confetti(); // Trigger celebration particles
+            document.getElementById('booth').classList.add('hidden');
+            document.getElementById('result').classList.remove('hidden');
+
+            const finalCanvas = document.createElement('canvas');
+            // Single row captured here, but scaled to standard strip size
+            finalCanvas.width = 340;
+            finalCanvas.height = 160; 
+            const ctx = finalCanvas.getContext('2d');
+
+            // Background & Border
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+
+            // Draw the captured dual image onto the strip template
+            if(photosCaptured.length > 0) {
+                ctx.drawImage(photosCaptured[0], 10, 10, 320, 120);
+            }
+
+            // Branding footer text
+            ctx.fillStyle = "#ff4b5c";
+            ctx.font = "bold 12px Arial";
+            ctx.textAlign = "center";
+            ctx.fillText("❤️ OUR LDR PHOTOBOOTH ❤️", finalCanvas.width / 2, 150);
+
+            document.getElementById('strip-container').appendChild(finalCanvas);
+        }
+    </script>
+</body>
+</html>
